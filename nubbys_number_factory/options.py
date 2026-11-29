@@ -88,10 +88,9 @@ class IncludeNubbyTrials(Toggle):
 
 class IncludePerks(Toggle):
     """
-    If enabled, "AP Perk Purchase" locations are included for all tracked
-    perks (sent by buying the dedicated AP Item shop slot while it
-    represents that location - not detected via chest pickup), for up to
-    27 additional checks.
+    Currently has no effect: perks are always shuffled into the item pool,
+    and there are no separate perk-purchase locations. Kept so existing
+    YAMLs keep working.
     """
     display_name = "Include Perk Checks"
     default = 1
@@ -119,11 +118,13 @@ class IncludeRestockMilestones(Toggle):
 
 class PointsCheckCount(Range):
     """
-    How many "Reach N Points" locations are included. Points accumulate
-    from a lifetime total that persists across runs: completing a round
+    How many "Reach N Points" locations are included. Completing a round
     awards 1 point for rounds 1-5, 2 points for rounds 6-10, 3 points for
-    rounds 11-15, and so on, increasing by 1 every 5 rounds. Locations are
-    placed for reaching 1, 2, 3, ... up to this many points.
+    rounds 11-15, and so on (a full 80-round run is 680 points). Points
+    carry over between runs. Each location is its own goal: "Reach N
+    Points" needs N points, and the counter resets to 0 when it's reached,
+    so the checks get steadily more expensive - all of the first 100 take
+    5,050 points in total, all 500 take 125,250.
     """
     display_name = "Points Check Count"
     range_start = 10
@@ -300,9 +301,9 @@ class ScoreGoal(Range):
 
 class IncludeItemPurchases(Toggle):
     """
-    If enabled, each round that hosts a shop sells exactly one Archipelago
-    item; once bought, that round's shop never offers another for the rest
-    of the game. Up to 69 checks total.
+    If enabled, each of the 14 shop rounds in a run (5, 10, 19, 25, 30, 35,
+    39, 45, 50, 59, 65, 70, 75, 79) sells one Archipelago check; once
+    bought, that round's shop never offers it again. 14 checks total.
     """
     display_name = "Include Shop Item Checks"
     default = 1

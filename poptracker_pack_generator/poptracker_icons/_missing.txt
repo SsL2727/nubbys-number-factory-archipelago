@@ -1,0 +1,5 @@
+spr_I_FlameThrower
+spr_I_FingerPuppet
+spr_I_Test2
+spr_I_Snake
+spr_I_Pointer

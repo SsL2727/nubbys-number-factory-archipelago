@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.apworld binary
+*.delta binary
+*.png binary
+*.ico binary
+*.zip binary

@@ -11,6 +11,9 @@ EnsureDataLoaded();
 // at a per-run temp folder it decompiled itself on the end user's machine,
 // without touching this default (my own dev-machine path, used for every
 // manual rebuild this project's development has relied on all along).
+// GML throws on reading a missing struct member (and `?? 0` does NOT catch it),
+// so every field a pre-patch save may lack is read through this guard.
+Func<string, string> LV = f => "(variable_struct_exists(_LoadVal, \"" + f + "\") ? _LoadVal." + f + " : 0)";
 string decompFolder = Environment.GetEnvironmentVariable("NNF_DECOMP_FOLDER") ?? @"F:\Nubby's Number Facotry AP\decompiled_source";
 
 // --- CHANGED in V20: item-pool lock/unlock + empty-tier safety net, PLUS a
@@ -395,16 +398,10 @@ _apSyncTimer += 1;
 if (_apSyncTimer >= 6)
 {
     _apSyncTimer = 0;
-    // V56 TEMPORARY diagnostic - this heartbeat fires every ~0.1s
-    // regardless of _apShopSlotShown, specifically so it can confirm
-    // whether obj_ItemMGMT_Step_0 (and this code) is even running at all
-    // during a shop visit, independent of whether the sync below has
-    // already succeeded. Cross-reference against NubbyClient.py's
-    // matching _debug_log calls in ap_debug.txt. Safe to remove once
-    // root-caused; append-only, read by nothing.
-    var _apDbgFile1 = file_text_open_append(""NubbyAP/ap_gml_debug.txt"");
-    file_text_write_string(_apDbgFile1, ""stepSync round="" + string(global.CurrentRnd) + "" shown="" + string(obj_GAME._apShopSlotShown) + "" fileExists="" + string(file_exists(""NubbyAP/ap_item_name.txt"")) + ""\n"");
-    file_text_close(_apDbgFile1);
+    // (V61: the V56 diagnostic heartbeat that lived here is gone - it
+    // opened, appended to and closed NubbyAP/ap_gml_debug.txt ten times a
+    // second for as long as a run was open, growing the file without limit
+    // on the same drive the game saves to.)
     if (!obj_GAME._apShopSlotShown)
     {
         if (file_exists(""NubbyAP/ap_item_name.txt""))
@@ -489,12 +486,6 @@ string giveItemPatch = @"
         // ItemOfferId1's current value) is what makes repeated showings
         // impossible within one visit.
         obj_GAME._apShopSlotShown = false;
-        // V56 TEMPORARY diagnostic - see NubbyClient.py's matching
-        // _debug_log calls. Safe to remove once root-caused; append-only,
-        // read by nothing.
-        var _apDbgFile0 = file_text_open_append(""NubbyAP/ap_gml_debug.txt"");
-        file_text_write_string(_apDbgFile0, ""giveItemPatch round="" + string(global.CurrentRnd) + "" fileExists="" + string(file_exists(""NubbyAP/ap_item_name.txt"")) + ""\n"");
-        file_text_close(_apDbgFile0);
         if (file_exists(""NubbyAP/ap_item_name.txt""))
         {
             var _apNameFile = file_text_open_read(""NubbyAP/ap_item_name.txt"");
@@ -683,6 +674,79 @@ if (giveItemStep2.Split(new[] { zoneShopEndAnchor }, StringSplitOptions.None).Le
     throw new Exception("scr_GiveItem zoneShopEndAnchor is not unique - refusing to patch ambiguously.");
 }
 string giveItemCombined = giveItemStep2.Replace(zoneShopEndAnchor, zoneShopEndAnchor + zoneShopEndBlock);
+
+// ============================================================
+// V62: empty Normal Shop pick lists. scr_GiveItem only puts an item in its
+// tier's pick list OddsWeightEarly/Mid/End[i] times for the current round
+// band, and a few AP items have a weight of 0 in rounds 1-10 (E-Block,
+// T-Block, All-Seeing Pyramid). When those are the ONLY unlocked Normal Shop
+// items - easy early in a seed, with one starting item per shop - all three
+// lists come out empty, the V35 tier fallback has nothing to fall back to,
+// and the very first ds_list_find_value returns undefined: "DoConv :1:
+// illegal undefined/null use at gml_Script_scr_GiveItem" on the round-5 shop
+// (obj_LvlMGMT_Alarm_8) or a shop event (obj_FakePeg_Merge_Destroy_0).
+// lockBlock's "Normal shop has something" net can't see this - it checks
+// InItemPool only, not the weights. Only when every list is empty, this adds
+// each unlocked Normal item to its own tier's list once, ignoring weight;
+// rarity balance is untouched whenever anything is weighted in. If nothing
+// at all is unlocked for the Normal Shop, one AP item is opened up (the same
+// last resort lockBlock already uses) so the pick loop can terminate.
+// ============================================================
+string giveItemEmptyAnchor = "        var _OptionList;";
+ThrowIfMissingOrAmbiguous2(giveItemCombined, giveItemEmptyAnchor, "scr_GiveItem _OptionList anchor (empty pick lists)");
+string giveItemEmptyBlock = @"        if (ds_list_size(_ComnArrayITEM) <= 0 && ds_list_size(_RareArrayITEM) <= 0 && ds_list_size(_UltraRareArrayITEM) <= 0)
+        {
+            for (var _apEi = 0; _apEi < array_length(obj_ItemMGMT.ItemTier); _apEi += 1)
+            {
+                if (obj_ItemMGMT.InItemPool[_apEi] == 1 || obj_ItemMGMT.InItemPool[_apEi] == 4)
+                {
+                    switch (obj_ItemMGMT.ItemTier[_apEi])
+                    {
+                        case 0:
+                            ds_list_add(_ComnArrayITEM, _apEi);
+                            break;
+                        case 1:
+                            ds_list_add(_RareArrayITEM, _apEi);
+                            break;
+                        case 2:
+                            ds_list_add(_UltraRareArrayITEM, _apEi);
+                            break;
+                    }
+                }
+            }
+            if (ds_list_size(_ComnArrayITEM) <= 0 && ds_list_size(_RareArrayITEM) <= 0 && ds_list_size(_UltraRareArrayITEM) <= 0 && variable_instance_exists(obj_ItemMGMT, ""ApOriginalItemPool""))
+            {
+                var _apEmptyIds = [0,2,3,4,5,8,9,10,11,12,14,16,17,20,21,22,23,24,29,30,31,32,33,35,37,40,41,44,48,52,53,55,56,59,65,67,149];
+                var _apEmptyCands = array_create(0);
+                for (var _apEc = 0; _apEc < array_length(_apEmptyIds); _apEc += 1)
+                {
+                    var _apEid = _apEmptyIds[_apEc];
+                    if (obj_ItemMGMT.ApOriginalItemPool[_apEid] == 1 || obj_ItemMGMT.ApOriginalItemPool[_apEid] == 4)
+                    {
+                        array_push(_apEmptyCands, _apEid);
+                    }
+                }
+                if (array_length(_apEmptyCands) > 0)
+                {
+                    var _apEpick = _apEmptyCands[irandom_range(0, array_length(_apEmptyCands) - 1)];
+                    obj_ItemMGMT.InItemPool[_apEpick] = obj_ItemMGMT.ApOriginalItemPool[_apEpick];
+                    switch (obj_ItemMGMT.ItemTier[_apEpick])
+                    {
+                        case 0:
+                            ds_list_add(_ComnArrayITEM, _apEpick);
+                            break;
+                        case 1:
+                            ds_list_add(_RareArrayITEM, _apEpick);
+                            break;
+                        default:
+                            ds_list_add(_UltraRareArrayITEM, _apEpick);
+                            break;
+                    }
+                }
+            }
+        }
+" + giveItemEmptyAnchor;
+giveItemCombined = giveItemCombined.Replace(giveItemEmptyAnchor, giveItemEmptyBlock);
 
 // --- NEW in V16: let Black Market start with just 1 real unlocked item,
 // shown as 3 copies, instead of the V12 safety net force-unlocking 2 more
@@ -1274,6 +1338,11 @@ if (lvlMgmtOriginal.Split(new[] { lvlMgmtMoneyAnchor }, StringSplitOptions.None)
     throw new Exception("obj_LvlMGMT_Create_0 money anchor is not unique - refusing to patch ambiguously.");
 }
 string lvlMgmtBonusBlock = @"
+// Always initialised (outside the file_exists check): read unconditionally
+// below, so a missing ap_bonus.txt (fresh install / client not run yet)
+// used to crash with 'global variable _apBonusJumbles not set'.
+global._apBonusJumbles = 0;
+global._apBonusRarity = 0;
 if (file_exists(""NubbyAP/ap_bonus.txt""))
 {
     var _bonusFile = file_text_open_read(""NubbyAP/ap_bonus.txt"");
@@ -1299,15 +1368,6 @@ if (file_exists(""NubbyAP/ap_bonus.txt""))
     file_text_close(_bonusFile);
     global.Money = 3 + _bonusMoney;
 }
-// V56 TEMPORARY diagnostic - confirms what obj_LvlMGMT_Create_0 actually
-// read for the jumble/rarity bonuses at run start (cross-reference
-// against NubbyClient.py's queue_bonus debug lines in ap_debug.txt).
-// Logged unconditionally (not just when the bonus file exists) so a
-// ""file never existed"" case is visible too, not just silent. Safe to
-// remove once root-caused; append-only, read by nothing.
-var _apDbgFile3 = file_text_open_append(""NubbyAP/ap_gml_debug.txt"");
-file_text_write_string(_apDbgFile3, ""lvlMgmtCreate bonusFileExists="" + string(file_exists(""NubbyAP/ap_bonus.txt"")) + "" apBonusJumbles="" + string(global._apBonusJumbles) + "" apBonusRarity="" + string(global._apBonusRarity) + ""\n"");
-file_text_close(_apDbgFile3);
 ";
 string lvlMgmtCombined = lvlMgmtOriginal.Replace(lvlMgmtMoneyAnchor, lvlMgmtMoneyAnchor + lvlMgmtBonusBlock);
 
@@ -1324,10 +1384,7 @@ string lvlMgmtCombined = lvlMgmtOriginal.Replace(lvlMgmtMoneyAnchor, lvlMgmtMone
 // the same Create_0 event).
 string jumbleBonusAnchor = "JumbleCharges = 1;";
 ThrowIfMissingOrAmbiguous2(lvlMgmtCombined, jumbleBonusAnchor, "obj_LvlMGMT_Create_0 JumbleCharges anchor (permanent bonus)");
-string jumbleBonusReplacement = @"JumbleCharges = 1 + global._apBonusJumbles;
-var _apDbgFile4 = file_text_open_append(""NubbyAP/ap_gml_debug.txt"");
-file_text_write_string(_apDbgFile4, ""lvlMgmtCreate JumbleCharges_final="" + string(JumbleCharges) + ""\n"");
-file_text_close(_apDbgFile4);";
+string jumbleBonusReplacement = @"JumbleCharges = 1 + global._apBonusJumbles;";
 lvlMgmtCombined = lvlMgmtCombined.Replace(jumbleBonusAnchor, jumbleBonusReplacement);
 
 // Plain "RareOdds = 50;" is NOT unique here - it's also a substring of
@@ -1505,17 +1562,24 @@ string calcWinZoneBlock = @"var _apZoneBlocked = false;
                     }
                 }
             }
+            // V61: this milestone check used to sit inside the
+            // ""if (!_apZoneBlocked)"" block below, so clearing round 20/40/60
+            // while the next zone was still locked never awarded ""Reach
+            // Round 20/40/60"" - the check for finishing a zone needed the
+            // unlock for the NEXT zone. The round was cleared either way;
+            // RoundMS[] makes it one-shot, so repeat clears of a capped round
+            // do nothing further.
+            if (global.CurrentRnd <= 80 && (global.CurrentRnd mod 5) == 0)
+            {
+                var _apMsIdx = (global.CurrentRnd div 5) - 1;
+                if (obj_GAME.RoundMS[_apMsIdx] == 0)
+                {
+                    obj_GAME.RoundMS[_apMsIdx] = 1;
+                    scr_SaveData(""Progression"");
+                }
+            }
             if (!_apZoneBlocked)
             {
-                if (global.CurrentRnd <= 80 && (global.CurrentRnd mod 5) == 0)
-                {
-                    var _apMsIdx = (global.CurrentRnd div 5) - 1;
-                    if (obj_GAME.RoundMS[_apMsIdx] == 0)
-                    {
-                        obj_GAME.RoundMS[_apMsIdx] = 1;
-                        scr_SaveData(""Progression"");
-                    }
-                }
                 global.CurrentRnd += 1;
             }";
 string calcWinCombined = calcWinOriginal.Replace(calcWinZoneAnchor, calcWinZoneBlock);
@@ -1632,7 +1696,7 @@ for (int i = 0; i < 16; i++)
     // must never reach obj_GAME.RoundMS[] (it would poison later == 0 / ==
     // 1 checks in the scr_CalcWinRound hook above rather than behaving as
     // "not yet completed").
-    roundMsLoadReadBlock += "\n                    Save_RoundMS" + i + " = _LoadVal.SaveRoundMS" + i + " ?? 0;";
+    roundMsLoadReadBlock += "\n                    Save_RoundMS" + i + " = " + LV("SaveRoundMS" + i) + ";";
 }
 string loaderStep1 = loaderOriginal.Replace(roundMsLoadReadAnchor, roundMsLoadReadBlock);
 
@@ -1684,12 +1748,12 @@ lvlMgmtCombined = lvlMgmtCombined.Replace(burstRestockCreateAnchor, burstRestock
 // already hooks - a genuine round advance, not a zone-blocked no-op).
 string burstRestockResetAnchor = @"if (!_apZoneBlocked)
             {
-                if (global.CurrentRnd <= 80 && (global.CurrentRnd mod 5) == 0)";
+                global.CurrentRnd += 1;";
 ThrowIfMissingOrAmbiguous2(calcWinCombined, burstRestockResetAnchor, "scr_CalcWinRound zone-block anchor (burst restock reset)");
 string burstRestockResetBlock = @"if (!_apZoneBlocked)
             {
                 _apBurstRestockCount = 0;
-                if (global.CurrentRnd <= 80 && (global.CurrentRnd mod 5) == 0)";
+                global.CurrentRnd += 1;";
 calcWinCombined = calcWinCombined.Replace(burstRestockResetAnchor, burstRestockResetBlock);
 
 // Shared check block, inlined at both restock-drain sites. This master
@@ -1768,12 +1832,12 @@ for (int i = 0; i < 17; i++)
 }
 saverCombined = saverCombined.Replace(restockMsSaveAnchor, restockMsSaveBlock);
 
-string restockMsLoadReadAnchor = "Save_RoundMS15 = _LoadVal.SaveRoundMS15 ?? 0;";
+string restockMsLoadReadAnchor = "Save_RoundMS15 = " + LV("SaveRoundMS15") + ";";
 ThrowIfMissingOrAmbiguous2(loaderCombined, restockMsLoadReadAnchor, "obj_Loader_Alarm_0 RoundMS15 read anchor (RestockMS load)");
 string restockMsLoadReadBlock = restockMsLoadReadAnchor;
 for (int i = 0; i < 17; i++)
 {
-    restockMsLoadReadBlock += "\n                    Save_RestockMS" + i + " = _LoadVal.SaveRestockMS" + i + " ?? 0;";
+    restockMsLoadReadBlock += "\n                    Save_RestockMS" + i + " = " + LV("SaveRestockMS" + i) + ";";
 }
 loaderCombined = loaderCombined.Replace(restockMsLoadReadAnchor, restockMsLoadReadBlock);
 
@@ -1832,6 +1896,54 @@ string apScoreIncrementBlock = @"_apBurstRestockCount = 0;
                     obj_GAME.ApGoalsReached += 1;
                     obj_GAME.ApScore = 0;
                     scr_SaveData(""Progression"");
+                }
+                // V61: ApScore only ever reached disk when a goal was hit (or
+                // some unrelated Progression save happened to fire), while
+                // every way into a run - Start Shift, New Game, Restart,
+                // Load Game - reloads Progression from disk. A normal game
+                // over does NOT save Progression in vanilla, so whatever had
+                // been earned toward the next goal was thrown away at the
+                // start of the next run. Harmless while goals cost a few
+                // points; once ""Reach N Points"" needs more than one run can
+                // earn in a single stretch, the checks stop coming entirely.
+                // V51 dropped the per-round scr_SaveData for a good reason
+                // (a full save writes the game's possibly-stale copy of
+                // EVERY field over the client's edits), so this writes just
+                // these two fields into a fresh read of the file instead -
+                // synchronous, and nothing else in the save is touched.
+                try
+                {
+                    if (file_exists(""NUBBY_Progression_F.save""))
+                    {
+                        var _apPsBuf = buffer_load(""NUBBY_Progression_F.save"");
+                        var _apPsStr = """";
+                        if (buffer_get_size(_apPsBuf) > 0)
+                        {
+                            _apPsStr = buffer_read(_apPsBuf, buffer_string);
+                        }
+                        buffer_delete(_apPsBuf);
+                        if (string_length(_apPsStr) > 0)
+                        {
+                            var _apPsArr = json_parse(_apPsStr);
+                            if (is_array(_apPsArr) && array_length(_apPsArr) > 0)
+                            {
+                                var _apPsVal = _apPsArr[0];
+                                if (is_struct(_apPsVal))
+                                {
+                                    variable_struct_set(_apPsVal, ""SaveApScore"", obj_GAME.ApScore);
+                                    variable_struct_set(_apPsVal, ""SaveApGoalsReached"", obj_GAME.ApGoalsReached);
+                                    var _apPsOut = json_stringify(_apPsArr);
+                                    var _apPsOutBuf = buffer_create(string_byte_length(_apPsOut) + 1, buffer_fixed, 1);
+                                    buffer_write(_apPsOutBuf, buffer_string, _apPsOut);
+                                    buffer_save(_apPsOutBuf, ""NUBBY_Progression_F.save"");
+                                    buffer_delete(_apPsOutBuf);
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (_apPsErr)
+                {
                 }";
 calcWinCombined = calcWinCombined.Replace(apScoreIncrementAnchor, apScoreIncrementBlock);
 
@@ -1839,9 +1951,9 @@ string apScoreSaveAnchor = "SaveRestockMS16: obj_GAME.RestockMS[16]";
 ThrowIfMissingOrAmbiguous2(saverCombined, apScoreSaveAnchor, "obj_Saver_Alarm_0 RestockMS16 anchor (ApScore save)");
 saverCombined = saverCombined.Replace(apScoreSaveAnchor, apScoreSaveAnchor + ",\n            SaveApScore: obj_GAME.ApScore,\n            SaveApGoalsReached: obj_GAME.ApGoalsReached");
 
-string apScoreLoadReadAnchor = "Save_RestockMS16 = _LoadVal.SaveRestockMS16 ?? 0;";
+string apScoreLoadReadAnchor = "Save_RestockMS16 = " + LV("SaveRestockMS16") + ";";
 ThrowIfMissingOrAmbiguous2(loaderCombined, apScoreLoadReadAnchor, "obj_Loader_Alarm_0 RestockMS16 read anchor (ApScore load)");
-loaderCombined = loaderCombined.Replace(apScoreLoadReadAnchor, apScoreLoadReadAnchor + "\n                    Save_ApScore = _LoadVal.SaveApScore ?? 0;\n                    Save_ApGoalsReached = _LoadVal.SaveApGoalsReached ?? 0;");
+loaderCombined = loaderCombined.Replace(apScoreLoadReadAnchor, apScoreLoadReadAnchor + "\n                    Save_ApScore = " + LV("SaveApScore") + ";\n                    Save_ApGoalsReached = " + LV("SaveApGoalsReached") + ";");
 
 string apScoreLoadApplyAnchor = "obj_GAME.RestockMS[16] = Save_RestockMS16;";
 ThrowIfMissingOrAmbiguous2(loaderCombined, apScoreLoadApplyAnchor, "obj_Loader_Alarm_0 RestockMS16 apply anchor (ApScore load)");
@@ -2423,7 +2535,7 @@ if (perkDonor == null)
 // PNGs are also archived alongside this project (re-locate/re-extract
 // them from F:\Nubby's Number Facotry AP\Perk Gifs\ if re-enabling this
 // after the scratchpad has been cleared).
-string perkPngDir = @"C:\Users\JAKECO~1\AppData\Local\Temp\claude\F--Nubby-s-Number-Facotry-AP\5b0be79f-b07c-483c-8a55-474d2ce44dc3\scratchpad\perk_png";
+string perkPngDir = @"<folder with the extracted spr_Perk_*Wiki.png files>";
 
 UndertaleSprite ImportWikiSprite(string spriteName, string pngFileName)
 {
@@ -2756,10 +2868,44 @@ importGroup.QueueReplace("gml_Object_obj_ItemParent_Alarm_0", itemParentAlarmCom
 importGroup.QueueReplace("gml_GlobalScript_scr_GameEv", gameEvCombined);
 #endif
 
+// ============================================================
+// V61: empty save files. When a save write fails (a full disk is enough)
+// the game leaves a 0-byte file behind, and every loader then does
+// buffer_load + buffer_read(buffer_string) on it, which throws ""Attempting
+// to read from outside the buffer"" - at boot for the Progression/settings
+// files (the game can no longer start at all) and on every autosave for
+// NUBBY_AutoSave_F.save. All of these loaders already bail out cleanly on
+// an empty STRING; they just never get that far. Reading through a size
+// check gives them the empty string they already know how to handle.
+// ============================================================
+string emptyBufAnchor = "var _LoadString = buffer_read(_Buffer, buffer_string);";
+string emptyBufGuarded = "var _LoadString = \"\";\n            if (buffer_get_size(_Buffer) > 0)\n            {\n                _LoadString = buffer_read(_Buffer, buffer_string);\n            }";
+string GuardEmptyBuffer(string source, string label, int expected)
+{
+    int found = source.Split(new[] { emptyBufAnchor }, StringSplitOptions.None).Length - 1;
+    if (found != expected)
+    {
+        throw new Exception(label + ": expected " + expected + " save-read sites, found " + found + " - decompiled source may have changed.");
+    }
+    return source.Replace(emptyBufAnchor, emptyBufGuarded);
+}
+loaderCombined = GuardEmptyBuffer(loaderCombined, "obj_Loader_Alarm_0", 12);
+string saveAutoCombined = GuardEmptyBuffer(File.ReadAllText(Path.Combine(decompFolder, "gml_GlobalScript_scr_Save_AutoSave.gml")), "scr_Save_AutoSave", 1);
+string loadAutoCombined = GuardEmptyBuffer(File.ReadAllText(Path.Combine(decompFolder, "gml_GlobalScript_scr_Load_AutoSave.gml")), "scr_Load_AutoSave", 1);
+// obj_LoadGameBtn_Other_10 has no empty-string bail-out of its own (it goes
+// straight to json_parse), so hand it an empty list instead.
+string loadBtnPath = Path.Combine(decompFolder, "gml_Object_obj_LoadGameBtn_Other_10.gml");
+string loadBtnOriginal = File.ReadAllText(loadBtnPath);
+ThrowIfMissingOrAmbiguous2(loadBtnOriginal, emptyBufAnchor, "obj_LoadGameBtn_Other_10 save read");
+string loadBtnCombined = loadBtnOriginal.Replace(emptyBufAnchor, "var _LoadString = \"[]\";\n    if (buffer_get_size(_Buffer) > 0)\n    {\n        _LoadString = buffer_read(_Buffer, buffer_string);\n    }\n    if (string_length(_LoadString) == 0)\n    {\n        _LoadString = \"[]\";\n    }");
+
 var importGroup = new CodeImportGroup(Data)
 {
     AutoCreateAssets = false,
 };
+importGroup.QueueReplace("gml_GlobalScript_scr_Save_AutoSave", saveAutoCombined);
+importGroup.QueueReplace("gml_GlobalScript_scr_Load_AutoSave", loadAutoCombined);
+importGroup.QueueReplace("gml_Object_obj_LoadGameBtn_Other_10", loadBtnCombined);
 importGroup.QueueReplace("gml_Object_obj_ItemMGMT_Create_0", createCombined);
 importGroup.QueueReplace("gml_Object_obj_ItemMGMT_Step_0", stepCombined);
 importGroup.QueueReplace("gml_GlobalScript_scr_GiveItem", giveItemCombined);

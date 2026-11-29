@@ -264,7 +264,7 @@ _GM_JSON_RETRIES = 8
 _GM_JSON_RETRY_DELAY = 0.1
 
 
-def _read_gm_json(path):
+def _read_gm_json(path, retries=None):
     """
     Read a GameMaker buffer_string JSON save file (null-terminated string).
     Retries briefly on failure - the game process itself writes these same
@@ -281,8 +281,9 @@ def _read_gm_json(path):
     retries, so real errors are still caught and logged by callers exactly
     as before.
     """
+    retries = retries or _GM_JSON_RETRIES
     last_err = None
-    for attempt in range(_GM_JSON_RETRIES):
+    for attempt in range(retries):
         try:
             with open(path, "rb") as f:
                 data = f.read()
@@ -291,7 +292,7 @@ def _read_gm_json(path):
             return json.loads(data.decode("utf-8"))
         except (OSError, ValueError) as e:
             last_err = e
-            if attempt < _GM_JSON_RETRIES - 1:
+            if attempt < retries - 1:
                 time.sleep(_GM_JSON_RETRY_DELAY)
     raise last_err
 
@@ -494,6 +495,14 @@ def deliver_challenges_unlock():
         print(f"[NubbyAP] deliver_challenges_unlock failed: {e}")
 
 
+def _reset_bonus_totals(room_dir):
+    """Zero this room's permanent-bonus totals ahead of a full item replay
+    (/resync), which then rebuilds them from every bonus item received."""
+    totals = {"money": 0, "lives": 0, "jumbles": 0, "rarity": 0}
+    _write_json(os.path.join(room_dir, "bonus_totals.json"), totals)
+    _write_bonus_file(totals)
+
+
 def _queue_trap(trap_code):
     """Appends a trap-type code to the pending-trap queue file (see
     TRAP_QUEUE_FILE) - the game mod applies and clears it on its own
@@ -503,16 +512,19 @@ def _queue_trap(trap_code):
     print(f"[NubbyAP] Trap queued: {trap_code}")
 
 
-def _queue_bonus(room_dir, kind, amount):
+def _queue_bonus(room_dir, kind, amount, apply_now=True):
     """Accumulate a permanent starting-money/lives/jumbles/rarity bonus for
-    this room."""
+    this room. apply_now=False (a /resync replay) only rebuilds the total -
+    the run in progress already had this bonus applied when it first
+    arrived."""
     path = os.path.join(room_dir, "bonus_totals.json")
     totals = _read_json(path, default={"money": 0, "lives": 0, "jumbles": 0, "rarity": 0})
     totals[kind] = totals.get(kind, 0) + amount
     _write_json(path, totals)
     _write_bonus_file(totals)
-    with open(BONUS_DELTA_FILE, "a") as f:
-        f.write(f"{kind}={amount}\n")
+    if apply_now:
+        with open(BONUS_DELTA_FILE, "a") as f:
+            f.write(f"{kind}={amount}\n")
     print(f"[NubbyAP] Permanent {kind} bonus -> {totals[kind]}")
     _debug_log(f"queue_bonus kind={kind} new_total={totals[kind]} bonus_file={BONUS_FILE}")
 
@@ -560,11 +572,37 @@ def _copy_save_files(src_dir, dst_dir):
         src = os.path.join(src_dir, fname)
         dst = os.path.join(dst_dir, fname)
         if os.path.exists(src):
+            if os.path.getsize(src) == 0:
+                # A 0-byte save is never a real state - it's what the game
+                # leaves behind when a write fails (e.g. a full disk).
+                # Copying it would overwrite the last good copy in the room
+                # slot/backups with nothing, which is exactly how one bad
+                # write used to become permanent data loss.
+                print(f"[NubbyAP] {fname} is empty in {src_dir} - not copying it over the existing copy")
+                continue
             shutil.copy2(src, dst)
             copied.append(fname)
         elif os.path.exists(dst):
             os.remove(dst)
     return copied
+
+
+def _heal_empty_live_saves(room_save_dir):
+    """If the game left a live save file empty (a failed write - the game
+    then crashes on boot reading it), put back this room's last good copy."""
+    for fname in PROGRESS_SAVE_FILES:
+        live = os.path.join(SAVE_DIR, fname)
+        good = os.path.join(room_save_dir, fname)
+        try:
+            if os.path.exists(live) and os.path.getsize(live) == 0:
+                if os.path.exists(good) and os.path.getsize(good) > 0:
+                    shutil.copy2(good, live)
+                    print(f"[NubbyAP] {fname} was empty (failed save) - restored this room's last good copy")
+                else:
+                    os.remove(live)
+                    print(f"[NubbyAP] {fname} was empty (failed save) and no good copy exists - removed it")
+        except OSError as e:
+            print(f"[NubbyAP] Could not repair empty save {fname}: {e}")
 
 
 def _read_json(path, default=None):
@@ -598,27 +636,219 @@ def _room_key(server_address: str) -> str:
 
 def _resolve_room_dir(server_address, seed_name, slot_name):
     """
-    Find (or create) the room folder for this seed. Rooms are keyed primarily
-    by host:port for readability, but disambiguated by seed_name/slot so a
-    reused port pointing at a different generated multiworld doesn't collide
-    with the old one.
+    Find (or create) the room folder for this seed + slot.
+
+    Returns (room_dir, manifest, duplicates). duplicates lists OTHER folders
+    holding the same seed + slot - left behind by older clients, see below -
+    which activate_room_save merges into room_dir.
+
+    A room used to be found by its host:port folder name alone, falling back
+    to seed/slot only to disambiguate a reused port. archipelago.gg hands a
+    room a NEW port every time it wakes up after going idle, so reconnecting
+    to the same game the next day looked like a brand-new room: the client
+    built a fresh, fully-locked save, replaced the player's live save with
+    it, reset the progress baseline and item index, and replayed every item.
+    The player kept receiving items but every check they then made was one
+    the server already had, so nothing ever seemed to send. Seed + slot is
+    what identifies a game, so that's what is matched now, across every
+    folder; the port only names newly created folders.
     """
     base_key = _room_key(server_address)
+    known_seed = bool(seed_name) and seed_name != "unknown_seed"
+
+    matches = []
+    if known_seed and os.path.isdir(SLOTS_DIR):
+        for entry in sorted(os.listdir(SLOTS_DIR)):
+            d = os.path.join(SLOTS_DIR, entry)
+            if entry.startswith("_") or not os.path.isdir(d):
+                continue
+            m = _read_json(os.path.join(d, "manifest.json"))
+            if isinstance(m, dict) and m.get("seed_name") == seed_name and m.get("slot") == slot_name:
+                matches.append((d, m))
+
+    if matches:
+        # Keep the folder that's already active if it's one of them (it
+        # holds the live save), else the one played most recently.
+        active = _active_room_dir()
+        keep = next((dm for dm in matches if active and os.path.normcase(dm[0]) == os.path.normcase(active)), None)
+        if keep is None:
+            keep = max(matches, key=lambda dm: _room_last_played(dm[0]))
+        room_dir, manifest = keep
+        if server_address and manifest.get("server_address") != server_address:
+            manifest["server_address"] = server_address
+            _write_json(os.path.join(room_dir, "manifest.json"), manifest)
+        duplicates = [d for d, _ in matches if d != room_dir]
+        return room_dir, manifest, duplicates
+
     candidate = os.path.join(SLOTS_DIR, base_key)
     suffix = 1
-    while True:
-        manifest = _read_json(os.path.join(candidate, "manifest.json"))
-        if manifest is None:
-            return candidate, {
-                "server_address": server_address,
-                "seed_name": seed_name,
-                "slot": slot_name,
-                "created": time.strftime("%Y-%m-%d %H:%M:%S"),
-            }
-        if manifest.get("seed_name") == seed_name and manifest.get("slot") == slot_name:
-            return candidate, manifest
+    while _read_json(os.path.join(candidate, "manifest.json")) is not None:
         suffix += 1
         candidate = os.path.join(SLOTS_DIR, f"{base_key}_{suffix}")
+    return candidate, {
+        "server_address": server_address,
+        "seed_name": seed_name,
+        "slot": slot_name,
+        "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }, []
+
+
+def _room_last_played(room_dir):
+    newest = 0.0
+    save_dir = os.path.join(room_dir, "save")
+    for fname in PROGRESS_SAVE_FILES:
+        try:
+            newest = max(newest, os.path.getmtime(os.path.join(save_dir, fname)))
+        except OSError:
+            pass
+    return newest
+
+
+# Lifetime fields that only ever go up within one seed - safe to merge by
+# taking the larger value from each copy (nothing can be "un-earned").
+_MERGE_MAX_FIELDS = {
+    "NUBBY_Progression_F.save": re.compile(
+        r"^(SaveSvWins\d+|SaveBeatChallenge\d+|SaveRoundMS\d+|SaveRestockMS\d+|SaveU_SV\d+|SaveU_ChallengeMode)$"),
+    "NUBBY_NubbyTrials_F.save": re.compile(r"^(SaveBeatNubbyTrialsLvl\d+|SaveNubbyTrialsWinsLvl\d+)$"),
+    "NUBBY_Progression3_F.save": re.compile(rf"^SaveU_Cosmo_NubbySkin{TONY_SKIN_INDEX}$"),
+}
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _merge_save_file(target_path, other_paths, fname):
+    """Raise target's lifetime fields to the best value found in any copy."""
+    pattern = _MERGE_MAX_FIELDS.get(fname)
+    if pattern is None or not os.path.exists(target_path) or os.path.getsize(target_path) == 0:
+        return False
+    try:
+        target = _read_gm_json(target_path, retries=2)
+        t0 = target[0]
+    except Exception:
+        return False
+    changed = False
+    for op in other_paths:
+        if not os.path.exists(op) or os.path.getsize(op) == 0:
+            continue
+        try:
+            o0 = _read_gm_json(op, retries=2)[0]
+        except Exception:
+            continue
+        for k, v in o0.items():
+            if pattern.match(k):
+                nv, nt = _num(v), _num(t0.get(k))
+                if nv is not None and (nt is None or nv > nt):
+                    t0[k] = v
+                    changed = True
+        if fname == "NUBBY_Progression_F.save":
+            # Points: goal count and the score toward the next goal travel
+            # together - take both from whichever copy is further along.
+            og, tg = _num(o0.get("SaveApGoalsReached")), _num(t0.get("SaveApGoalsReached"))
+            if og is not None and (tg is None or og > tg):
+                t0["SaveApGoalsReached"] = o0["SaveApGoalsReached"]
+                t0["SaveApScore"] = o0.get("SaveApScore", 0)
+                changed = True
+    if changed:
+        _write_gm_json(target_path, target)
+    return changed
+
+
+def _merge_duplicate_rooms(room_dir, duplicates, live_is_room):
+    """
+    Fold duplicate folders of the same seed + slot (see _resolve_room_dir)
+    into room_dir, then move them aside to AP_SaveSlots/_merged/ (never
+    deleted). Save progress is merged into the LIVE save when room_dir is
+    the active room (the live save is its current state), otherwise into
+    room_dir's own save copy, which activate_room_save then loads.
+    """
+    save_target_dir = SAVE_DIR if live_is_room else os.path.join(room_dir, "save")
+    others = [os.path.join(d, "save") for d in duplicates]
+    merged = []
+    for fname in _MERGE_MAX_FIELDS:
+        if _merge_save_file(os.path.join(save_target_dir, fname),
+                            [os.path.join(o, fname) for o in others], fname):
+            merged.append(fname)
+
+    def union_list(name):
+        path = os.path.join(room_dir, name)
+        cur = _read_json(path, default=[])
+        cur = cur if isinstance(cur, list) else []
+        out = list(cur)
+        for d in duplicates:
+            other = _read_json(os.path.join(d, name), default=[])
+            for x in (other if isinstance(other, list) else []):
+                if x not in out:
+                    out.append(x)
+        if out != cur:
+            _write_json(path, out)
+
+    for name in ("unlocked_pool.json", "unlocked_perks.json", "unlocked_features.json",
+                 "unlocked_zones.json", PENDING_CHECKS_FILE_NAME):
+        union_list(name)
+
+    shop_path = _round_shop_state_path(room_dir)
+    shop = _read_shop_state(room_dir)
+    consumed = shop.setdefault("consumed", [])
+    for d in duplicates:
+        for slot in _read_shop_state(d).get("consumed", []):
+            if slot not in consumed:
+                consumed.append(slot)
+    _write_json(shop_path, shop)
+
+    totals_path = os.path.join(room_dir, "bonus_totals.json")
+    totals = _read_json(totals_path, default=None)
+    if not isinstance(totals, dict):
+        totals = {}
+    for d in duplicates:
+        other = _read_json(os.path.join(d, "bonus_totals.json"), default={})
+        for kind, amount in (other.items() if isinstance(other, dict) else []):
+            if isinstance(amount, (int, float)) and amount > totals.get(kind, 0):
+                totals[kind] = amount
+    if totals:
+        _write_json(totals_path, totals)
+
+    # Item bookmark: every per-item effect above is already merged, so the
+    # furthest any copy got is the right place to resume.
+    best_index = 0
+    for d in [room_dir] + list(duplicates):
+        try:
+            best_index = max(best_index, int(open(os.path.join(d, "item_index.txt")).read().strip()))
+        except Exception:
+            pass
+    if best_index:
+        with open(os.path.join(room_dir, "item_index.txt"), "w") as f:
+            f.write(str(best_index))
+
+    # Baseline: lowest value per key. Re-reporting something the server
+    # already has is harmless (it's filtered out before sending); a baseline
+    # set too HIGH would hide checks forever.
+    base_path = os.path.join(room_dir, "progress_baseline.json")
+    bases = [b for b in (_read_json(os.path.join(x, "progress_baseline.json"))
+                         for x in [room_dir] + list(duplicates)) if isinstance(b, dict)]
+    if bases:
+        merged_base = {}
+        for key in set().union(*bases):
+            vals = [b[key] for b in bases if key in b]
+            merged_base[key] = min(vals)
+        _write_json(base_path, merged_base)
+
+    aside = os.path.join(SLOTS_DIR, "_merged")
+    os.makedirs(aside, exist_ok=True)
+    for d in duplicates:
+        dest = os.path.join(aside, os.path.basename(d) + time.strftime("_%Y%m%d_%H%M%S"))
+        try:
+            shutil.move(d, dest)
+        except Exception as e:
+            print(f"[NubbyAP] Could not move duplicate room folder {d} aside: {e}")
+    print(f"[NubbyAP] Merged {len(duplicates)} duplicate save slot(s) for this game into {room_dir}"
+          + (f" (save fields: {', '.join(merged)})" if merged else ""))
+    if live_is_room and merged and _game_already_running():
+        print("[NubbyAP] The game is running - restart it so it picks up the merged progress.")
 
 
 def _prune_backups(backups_dir):
@@ -777,12 +1007,19 @@ def activate_room_save(server_address, seed_name, slot_name, slot_data=None):
             print("[NubbyAP] regardless of whether the game itself expects that.")
             print("[NubbyAP] " + "!" * 60)
 
-    room_dir, manifest = _resolve_room_dir(server_address, seed_name, slot_name)
+    room_dir, manifest, duplicates = _resolve_room_dir(server_address, seed_name, slot_name)
     room_save_dir = os.path.join(room_dir, "save")
+    previous_room_dir = _active_room_dir()
+    if duplicates:
+        try:
+            _merge_duplicate_rooms(
+                room_dir, duplicates,
+                live_is_room=bool(previous_room_dir) and os.path.normcase(previous_room_dir) == os.path.normcase(room_dir))
+        except Exception as e:
+            print(f"[NubbyAP] Merging duplicate save slots failed (non-fatal): {e}")
     is_new_room = not os.path.isdir(room_save_dir)
 
-    previous_room_dir = _active_room_dir()
-    switching_rooms = previous_room_dir != room_dir
+    switching_rooms = not previous_room_dir or os.path.normcase(previous_room_dir) != os.path.normcase(room_dir)
 
     if switching_rooms:
         # A genuinely different room's history shouldn't linger in the
@@ -838,6 +1075,7 @@ def activate_room_save(server_address, seed_name, slot_name, slot_data=None):
     else:
         # Same room reconnecting (e.g. a network blip) - the live save is
         # already current, just make sure the room slot reflects it.
+        _heal_empty_live_saves(room_save_dir)
         _copy_save_files(SAVE_DIR, room_save_dir)
         print(f"[NubbyAP] Reconnected to already-active room {room_dir}")
 
@@ -858,8 +1096,11 @@ def activate_room_save(server_address, seed_name, slot_name, slot_data=None):
 
     # A leftover purchase signal from whatever room was active before this
     # swap must not be replayed as a check against the newly-activated
-    # room's (different) current offer on the very next poll.
-    if os.path.exists(ITEM_PURCHASED_SIGNAL_FILE):
+    # room's (different) current offer on the very next poll. Only on an
+    # actual room change though: on a same-room reconnect the signal is a
+    # real purchase the player already paid for while the client was away,
+    # and deleting it here silently threw that check away.
+    if (switching_rooms or is_new_room) and os.path.exists(ITEM_PURCHASED_SIGNAL_FILE):
         os.remove(ITEM_PURCHASED_SIGNAL_FILE)
 
     return room_dir
@@ -868,12 +1109,25 @@ def activate_room_save(server_address, seed_name, slot_name, slot_data=None):
 # ── Save-file polling: detecting checks with no game cooperation ───────────
 
 def _read_progress_snapshot():
-    """Everything the check-poller cares about, read straight from disk."""
+    """Everything the check-poller cares about, read straight from disk.
+
+    A save file that doesn't exist yet counts as "nothing achieved" -
+    NUBBY_NubbyTrials_F.save in particular is only created once Nubby Trials
+    has been played. Both files used to be required, so a player who had
+    never opened Nubby Trials got None here on every single poll and the
+    client never detected a single check (it still received items fine).
+    None is now only returned for a file that exists but can't be read
+    right now (mid-write), so that tick is skipped instead of misread."""
+    def load(fname):
+        path = os.path.join(SAVE_DIR, fname)
+        if not os.path.exists(path):
+            return [{}]
+        return _read_gm_json(path, retries=3)
     try:
-        prog = _read_gm_json(os.path.join(SAVE_DIR, "NUBBY_Progression_F.save"))
-        trials = _read_gm_json(os.path.join(SAVE_DIR, "NUBBY_NubbyTrials_F.save"))
+        prog = load("NUBBY_Progression_F.save")
+        trials = load("NUBBY_NubbyTrials_F.save")
     except Exception as e:
-        print(f"[NubbyAP] progress snapshot read failed: {e}")
+        _debug_log(f"progress snapshot read failed: {e}")
         return None
 
     p0 = prog[0] if prog else {}
@@ -932,26 +1186,44 @@ def _zeroed_progress_baseline():
     return snap
 
 
-def _read_current_all_points():
-    """The live run's AllPoints (A_AllPoints in NUBBY_AutoSave_F.save) -
-    0 if no run is currently in progress (file absent between runs).
-    Separate from _read_progress_snapshot because this value resets every
-    run and needs delta-only-on-increase handling, not baseline-diffing."""
+def _read_autosave_field(field):
+    """One field of the live run's NUBBY_AutoSave_F.save.
+
+    Returns 0 when no run is in progress (file absent between runs) and
+    None when the file exists but couldn't be read right now (mid-write, or
+    empty after a failed save). The absent case is checked up front on
+    purpose: _read_gm_json retries with sleeps, and this is polled twice
+    every POLL_INTERVAL from the asyncio loop - going through the retries
+    for a file that simply isn't there froze the client UI for ~1.4s out of
+    every 2s whenever the player was between runs."""
+    path = os.path.join(SAVE_DIR, "NUBBY_AutoSave_F.save")
+    if not os.path.exists(path):
+        return 0
     try:
-        data = _read_gm_json(os.path.join(SAVE_DIR, "NUBBY_AutoSave_F.save"))
-        return float(data[0].get("A_AllPoints", 0) or 0)
+        data = _read_gm_json(path, retries=2)
+        return data[0].get(field, 0) or 0
     except Exception:
-        return 0.0
+        return None
+
+
+def _read_current_all_points():
+    """The live run's AllPoints - 0 if no run is in progress, None if the
+    autosave is momentarily unreadable (callers must skip that tick, see
+    _update_cumulative_score)."""
+    value = _read_autosave_field("A_AllPoints")
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _read_current_round():
-    """The live run's current round (A_CurrentRound in NUBBY_AutoSave_F.save)
-    - 0 if no run is currently in progress. Same file/pattern as
-    _read_current_all_points."""
+    """The live run's current round - 0 if no run is in progress or the
+    autosave is momentarily unreadable."""
+    value = _read_autosave_field("A_CurrentRound")
     try:
-        data = _read_gm_json(os.path.join(SAVE_DIR, "NUBBY_AutoSave_F.save"))
-        return int(data[0].get("A_CurrentRound", 0) or 0)
-    except Exception:
+        return int(value or 0)
+    except (TypeError, ValueError):
         return 0
 
 
@@ -991,13 +1263,22 @@ def _update_cumulative_score(room_dir):
     decrease (a new run started) just resyncs the tracker without
     subtracting. Returns the updated cumulative total."""
     path = os.path.join(room_dir, SCORE_STATE_FILE_NAME)
-    state = _read_json(path, default={"last_all_points": 0.0, "cumulative_score": 0.0})
+    state = _read_json(path, default=None)
+    if not isinstance(state, dict):
+        state = {}
+    last = float(state.get("last_all_points", 0.0) or 0.0)
+    total = float(state.get("cumulative_score", 0.0) or 0.0)
     current = _read_current_all_points()
-    if current > state["last_all_points"]:
-        state["cumulative_score"] += current - state["last_all_points"]
-    state["last_all_points"] = current
-    _write_json(path, state)
-    return state["cumulative_score"]
+    if current is None:
+        # Autosave unreadable this tick. Treating that as 0 would look like
+        # "a new run started", and the next good read would then add the
+        # run's whole score to the total a second time.
+        return total
+    if current > last:
+        total += current - last
+    if current != last or "cumulative_score" not in state:
+        _write_json(path, {"last_all_points": current, "cumulative_score": total})
+    return total
 
 
 def _append_ap_log_line(text):
@@ -1128,6 +1409,10 @@ def _read_shop_state(room_dir):
     return state
 
 
+_DEBUG_LOG_MAX_BYTES = 512 * 1024
+_debug_last_msg = None
+
+
 def _debug_log(msg):
     """TEMPORARY diagnostic - appends a timestamped line to
     NubbyAP/ap_debug.txt. Lets the GML side's own debug log (see the
@@ -1136,8 +1421,19 @@ def _debug_log(msg):
     pin down whether a reported "AP item doesn't show without a reroll"
     case is a client-side (this file) or game-side (GML) problem. Safe to
     remove entirely once root-caused; never read by anything else."""
+    # Only state CHANGES are logged, and the file is capped: this used to
+    # append one line per poll (every 2s, forever) and had grown to ~20 MB
+    # on a system drive that then ran out of space mid-save.
+    global _debug_last_msg
+    if msg == _debug_last_msg:
+        return
+    _debug_last_msg = msg
     try:
-        with open(os.path.join(SAVE_FOLDER, "ap_debug.txt"), "a", encoding="utf-8") as f:
+        path = os.path.join(SAVE_FOLDER, "ap_debug.txt")
+        mode = "a"
+        if os.path.exists(path) and os.path.getsize(path) > _DEBUG_LOG_MAX_BYTES:
+            mode = "w"
+        with open(path, mode, encoding="utf-8") as f:
             f.write(f"{time.time():.2f} {msg}\n")
     except Exception:
         pass
@@ -1183,7 +1479,11 @@ def _pick_next_ap_offer(room_dir, ctx):
             slot = SHOP_ROUNDS.index(current_round) + 1
         else:
             for candidate in range(1, len(SHOP_ROUNDS) + 1):
-                if candidate not in consumed:
+                # Also skip slots the server already has: with a lost or
+                # reset round_shop_state.json the first "unconsumed" slot
+                # could be one that's long since checked, which made this
+                # offer nothing at all for the rest of the game.
+                if candidate not in consumed and (BASE_ID + 1000 + candidate) not in checked:
                     slot = candidate
                     break
         if slot is not None and slot not in consumed:
@@ -1399,10 +1699,21 @@ class NubbyCommandProcessor(ClientCommandProcessor):
             # slot has ever received - safe since every delivery handler
             # (deliver_supervisor, _queue_unlocked_item, etc.) is already
             # an idempotent "apply if not already applied" operation.
+            # ...except the permanent bonuses and traps, which are NOT
+            # idempotent: replaying them used to add every Permanent Coins/
+            # Extra Life/etc. on top of the existing totals again (doubling
+            # them on each /resync) and re-fire every trap ever received.
+            # The totals are zeroed here and rebuilt by the replay;
+            # resync_replay tells the ReceivedItems handler to skip traps
+            # and the apply-to-current-run bonus queue for that one replay.
             try:
                 index_file = _item_index_path()
                 if os.path.exists(index_file):
                     os.remove(index_file)
+                room_dir = _active_room_dir()
+                if room_dir:
+                    _reset_bonus_totals(room_dir)
+                self.ctx.resync_replay = True
             except OSError:
                 pass
             self.ctx.syncing = True
@@ -1463,6 +1774,9 @@ class NubbyContext(CommonContext):
         self.include_perks = True
         self.include_traps = False
         self.points_check_count = 100
+        self.resync_replay = False
+        self._sent_pending = set()
+        self._last_pending_send = 0.0
         os.makedirs(self.save_folder, exist_ok=True)
 
     async def server_auth(self, password_requested: bool = False):
@@ -1643,6 +1957,22 @@ class NubbyContext(CommonContext):
 
                 print(f"[NubbyAP] ReceivedItems: server_index={server_index}, {len(items)} items, last_index={last_index}")
 
+                if server_index > last_index:
+                    # A gap: items between last_index and server_index were
+                    # never processed here (dropped by the room-not-ready
+                    # race above, or sent while this client was closed and
+                    # the bookmark was lost). Carrying on would write the
+                    # bookmark past them and hide them for good - ask for
+                    # the full list instead; the skip logic below then picks
+                    # up exactly the ones not yet applied.
+                    print(f"[NubbyAP] Missed items {last_index}..{server_index - 1} - requesting a full resync")
+                    self.syncing = True
+                    return
+
+                replaying = self.resync_replay and server_index == 0 and last_index == 0
+                if replaying:
+                    self.resync_replay = False
+
                 skip = max(0, last_index - server_index)
                 new_items = items[skip:]
 
@@ -1662,21 +1992,21 @@ class NubbyContext(CommonContext):
                     elif ap_id == BASE_ID + 3000:
                         room_dir = _active_room_dir()
                         if room_dir:
-                            _queue_bonus(room_dir, "money", 5)
+                            _queue_bonus(room_dir, "money", 5, apply_now=not replaying)
                     elif ap_id == BASE_ID + 3001:
                         room_dir = _active_room_dir()
                         if room_dir:
-                            _queue_bonus(room_dir, "lives", 1)
+                            _queue_bonus(room_dir, "lives", 1, apply_now=not replaying)
                     elif ap_id == BASE_ID + 3002:
                         pass  # Filler: Nubby - intentionally does nothing
                     elif ap_id == BASE_ID + 3003:
                         room_dir = _active_room_dir()
                         if room_dir:
-                            _queue_bonus(room_dir, "jumbles", 1)
+                            _queue_bonus(room_dir, "jumbles", 1, apply_now=not replaying)
                     elif ap_id == BASE_ID + 3004:
                         room_dir = _active_room_dir()
                         if room_dir:
-                            _queue_bonus(room_dir, "rarity", 2)
+                            _queue_bonus(room_dir, "rarity", 2, apply_now=not replaying)
                     elif ap_id == BASE_ID + 4000:
                         deliver_tony_skin()
                     elif ap_id == BASE_ID + 4004:  # Progressive Zone Unlock
@@ -1690,7 +2020,8 @@ class NubbyContext(CommonContext):
                         if room_dir:
                             _queue_unlocked_feature(room_dir, FEATURE_UNLOCK_AP_IDS[ap_id])
                     elif ap_id in TRAP_AP_ID_TO_CODE:
-                        _queue_trap(TRAP_AP_ID_TO_CODE[ap_id])
+                        if not replaying:
+                            _queue_trap(TRAP_AP_ID_TO_CODE[ap_id])
                     elif ap_id in _ID_MAP:
                         game_id = _ID_MAP[ap_id]
                         room_dir = _active_room_dir()
@@ -1717,11 +2048,17 @@ class NubbyContext(CommonContext):
             checked = args.get("checked_locations", [])
             if checked:
                 self.locations_checked = set(getattr(self, "locations_checked", None) or []) | set(checked)
-                with open(os.path.join(folder, "checked_locs_server.txt"), "a") as f:
-                    for loc_id in checked:
+                with open(os.path.join(folder, "checked_locs_server.txt"), "w") as f:
+                    for loc_id in sorted(self.locations_checked):
                         f.write(f"{loc_id}\n")
 
-    async def disconnect(self, allow_autoreconnect: bool = False):
+    def local_disconnect_cleanup(self, allow_autoreconnect: bool = False):
+        """Everything a disconnect has to do on THIS machine. Split out of
+        disconnect() because closing the client window goes through
+        CommonContext.shutdown(), which never calls disconnect() - so
+        connected.flag and every lock/pool file used to be left behind
+        (the game kept showing AP state with no client running) and the
+        room's save slot never got its final copy."""
         flag = os.path.join(self.save_folder, "connected.flag")
         if os.path.exists(flag):
             os.remove(flag)
@@ -1763,6 +2100,12 @@ class NubbyContext(CommonContext):
                 _copy_save_files(SAVE_DIR, os.path.join(room_dir, "save"))
         except Exception:
             pass
+
+    async def disconnect(self, allow_autoreconnect: bool = False):
+        try:
+            self.local_disconnect_cleanup(allow_autoreconnect)
+        except Exception as e:
+            print(f"[NubbyAP] disconnect cleanup failed (non-fatal): {e}")
         await super().disconnect(allow_autoreconnect)
 
     def run_gui(self):
@@ -1776,6 +2119,146 @@ class NubbyContext(CommonContext):
         self.ui_task = asyncio.create_task(self.ui.async_run(), name="UI")
 
 
+PENDING_CHECKS_FILE_NAME = "pending_checks.json"
+PENDING_RESEND_INTERVAL = 10.0
+
+
+def _is_connected(ctx):
+    """True only while there's a live, authenticated server connection."""
+    try:
+        server = ctx.server
+        if server is None or server.socket is None or getattr(server.socket, "closed", False):
+            return False
+        return bool(getattr(ctx, "missing_locations", None) or getattr(ctx, "checked_locations", None))
+    except Exception:
+        return False
+
+
+async def _flush_checks(ctx, room_dir, new_checks):
+    """
+    Queue newly detected checks on disk and (re)send everything the server
+    hasn't confirmed yet.
+
+    Detection is a diff against progress_baseline.json, and the baseline
+    moves forward the moment a change is seen - so a check used to exist
+    only in the one LocationChecks packet sent on that same tick. If the
+    connection was down at that instant (or the client was closed before it
+    reconnected) the packet went nowhere and the check was gone for good:
+    nothing would ever detect it again. Now every detected check is written
+    to pending_checks.json first and stays there until the server itself
+    lists it as checked, across disconnects and client restarts.
+    """
+    path = os.path.join(room_dir, PENDING_CHECKS_FILE_NAME)
+    stored = _read_json(path, default=[])
+    before = set(stored) if isinstance(stored, list) else set()
+    pending = before | set(new_checks)
+
+    connected = _is_connected(ctx)
+    if connected:
+        missing = set(getattr(ctx, "missing_locations", None) or ())
+        # Confirmed by the server, or not a location in this seed at all
+        # (an option that's off) - either way nothing left to send.
+        pending &= missing
+
+    if pending != before:
+        _write_json(path, sorted(pending))
+
+    if not pending or not connected:
+        return
+    fresh = pending - ctx._sent_pending
+    now = time.monotonic()
+    if fresh or (now - ctx._last_pending_send) >= PENDING_RESEND_INTERVAL:
+        await ctx.send_msgs([{"cmd": "LocationChecks", "locations": sorted(pending)}])
+        ctx._sent_pending = set(pending)
+        ctx._last_pending_send = now
+        ctx.locations_checked = set(ctx.locations_checked or []) | pending
+        if fresh:
+            print(f"[NubbyAP] Sent {len(fresh)} check(s): {sorted(fresh)}")
+
+
+async def _progress_tick(ctx: NubbyContext):
+    room_dir = _active_room_dir()
+    if room_dir:
+        baseline_path = os.path.join(room_dir, "progress_baseline.json")
+        baseline = _read_json(baseline_path)
+        snap = _read_progress_snapshot()
+
+        # Keep the AP Item slot loaded with a still-unchecked offer, and
+        # collect any checks that got sent by buying it since last poll.
+        # The offer naturally advances on the *next* poll once its check
+        # lands in ctx.locations_checked below.
+        # Order matters: the purchase signal is read against the offer
+        # that was on sale when it was written. Re-picking first (the
+        # old order) cleared that offer whenever the player bought the
+        # AP item and left the shop within one poll interval - the
+        # round had moved on, the offer file was emptied, and the
+        # purchase was thrown away with the coins already spent.
+        purchase_checks = _consume_ap_item_purchase_signal(room_dir)
+        _pick_next_ap_offer(room_dir, ctx)
+
+        new_checks = list(purchase_checks)
+        goal_wins = 0
+        cumulative_score = _update_cumulative_score(room_dir) if ctx.score_goal else 0
+
+        if snap is not None:
+            if baseline is None:
+                # Cold start for this room - record current state as the
+                # baseline rather than treating everything as a new check.
+                _write_json(baseline_path, snap)
+            else:
+                for i in range(1, 12):
+                    key = f"sv_wins_{i}"
+                    if snap.get(key, 0) > baseline.get(key, 0):
+                        new_checks.append(BASE_ID + i)
+                    if i in ctx.goal_supervisors and snap.get(key, 0) > 0:
+                        goal_wins += 1
+                for i in range(12):
+                    key = f"challenge_{i}"
+                    if snap.get(key) and not baseline.get(key):
+                        new_checks.append(BASE_ID + 100 + i)
+                for i in range(1, 6):
+                    key = f"trial_{i}"
+                    if snap.get(key) and not baseline.get(key):
+                        new_checks.append(BASE_ID + 200 + i)
+                for n in range(5, 81, 5):
+                    key = f"round_ms_{n}"
+                    if snap.get(key) and not baseline.get(key):
+                        new_checks.append(BASE_ID + 400 + n)
+                for i in range(len(RESTOCK_THRESHOLDS)):
+                    key = f"restock_ms_{i}"
+                    if snap.get(key) and not baseline.get(key):
+                        new_checks.append(BASE_ID + 500 + i)
+
+                # Points system - ap_goals_reached is a single lifetime
+                # count that only ever increases (the in-progress score
+                # itself resets every goal, so it isn't diffed here) -
+                # a jump can cover many sequential goals at once if the
+                # client was offline/disconnected across several, so
+                # report every goal index newly covered, capped at this
+                # seed's configured points_check_count.
+                old_goals = baseline.get("ap_goals_reached", 0) or 0
+                new_goals = snap.get("ap_goals_reached", 0) or 0
+                if new_goals > old_goals:
+                    lo = int(old_goals) + 1
+                    hi = min(int(new_goals), ctx.points_check_count)
+                    for i in range(lo, hi + 1):
+                        new_checks.append(BASE_ID + 1200 + i - 1)
+
+                supervisor_goal_met = bool(ctx.required_count) and goal_wins >= ctx.required_count
+                score_goal_met = bool(ctx.score_goal) and cumulative_score >= ctx.score_goal
+                if not ctx.finished_game and _is_connected(ctx) and (supervisor_goal_met or score_goal_met):
+                    await ctx.send_msgs([{"cmd": "StatusUpdate", "status": ClientStatus.CLIENT_GOAL}])
+                    ctx.finished_game = True
+                    reason = "score goal" if score_goal_met and not supervisor_goal_met else "supervisors beaten"
+                    print(f"[NubbyAP] Goal complete! ({reason})")
+
+                if snap != baseline:
+                    _write_json(baseline_path, snap)
+
+        await _flush_checks(ctx, room_dir, new_checks)
+
+
+
 async def progress_watcher(ctx: NubbyContext):
     """
     Polls the game's own save files for Supervisor wins / Challenge
@@ -1784,91 +2267,26 @@ async def progress_watcher(ctx: NubbyContext):
     cooperation from the game's own code is required for any of this.
     """
     while not ctx.exit_event.is_set():
-        if ctx.syncing and ctx.server_task:
-            sync_msg = [{"cmd": "Sync"}]
-            if ctx.locations_checked:
-                sync_msg.append({"cmd": "LocationChecks",
-                                 "locations": list(ctx.locations_checked)})
-            await ctx.send_msgs(sync_msg)
-            ctx.syncing = False
-
-        room_dir = _active_room_dir()
-        if room_dir:
-            baseline_path = os.path.join(room_dir, "progress_baseline.json")
-            baseline = _read_json(baseline_path)
-            snap = _read_progress_snapshot()
-
-            # Keep the AP Item slot loaded with a still-unchecked offer, and
-            # collect any checks that got sent by buying it since last poll.
-            # The offer naturally advances on the *next* poll once its check
-            # lands in ctx.locations_checked below.
-            _pick_next_ap_offer(room_dir, ctx)
-            purchase_checks = _consume_ap_item_purchase_signal(room_dir)
-
-            new_checks = list(purchase_checks)
-            goal_wins = 0
-            cumulative_score = _update_cumulative_score(room_dir) if ctx.score_goal else 0
-
-            if snap is not None:
-                if baseline is None:
-                    # Cold start for this room - record current state as the
-                    # baseline rather than treating everything as a new check.
-                    _write_json(baseline_path, snap)
-                else:
-                    for i in range(1, 12):
-                        key = f"sv_wins_{i}"
-                        if snap.get(key, 0) > baseline.get(key, 0):
-                            new_checks.append(BASE_ID + i)
-                        if i in ctx.goal_supervisors and snap.get(key, 0) > 0:
-                            goal_wins += 1
-                    for i in range(12):
-                        key = f"challenge_{i}"
-                        if snap.get(key) and not baseline.get(key):
-                            new_checks.append(BASE_ID + 100 + i)
-                    for i in range(1, 6):
-                        key = f"trial_{i}"
-                        if snap.get(key) and not baseline.get(key):
-                            new_checks.append(BASE_ID + 200 + i)
-                    for n in range(5, 81, 5):
-                        key = f"round_ms_{n}"
-                        if snap.get(key) and not baseline.get(key):
-                            new_checks.append(BASE_ID + 400 + n)
-                    for i in range(len(RESTOCK_THRESHOLDS)):
-                        key = f"restock_ms_{i}"
-                        if snap.get(key) and not baseline.get(key):
-                            new_checks.append(BASE_ID + 500 + i)
-
-                    # Points system - ap_goals_reached is a single lifetime
-                    # count that only ever increases (the in-progress score
-                    # itself resets every goal, so it isn't diffed here) -
-                    # a jump can cover many sequential goals at once if the
-                    # client was offline/disconnected across several, so
-                    # report every goal index newly covered, capped at this
-                    # seed's configured points_check_count.
-                    old_goals = baseline.get("ap_goals_reached", 0) or 0
-                    new_goals = snap.get("ap_goals_reached", 0) or 0
-                    if new_goals > old_goals:
-                        lo = int(old_goals) + 1
-                        hi = min(int(new_goals), ctx.points_check_count)
-                        for i in range(lo, hi + 1):
-                            new_checks.append(BASE_ID + 1200 + i - 1)
-
-                    supervisor_goal_met = bool(ctx.required_count) and goal_wins >= ctx.required_count
-                    score_goal_met = bool(ctx.score_goal) and cumulative_score >= ctx.score_goal
-                    if not ctx.finished_game and ctx.server_task and (supervisor_goal_met or score_goal_met):
-                        await ctx.send_msgs([{"cmd": "StatusUpdate", "status": ClientStatus.CLIENT_GOAL}])
-                        ctx.finished_game = True
-                        reason = "score goal" if score_goal_met and not supervisor_goal_met else "supervisors beaten"
-                        print(f"[NubbyAP] Goal complete! ({reason})")
-
-                    if snap != baseline:
-                        _write_json(baseline_path, snap)
-
-            if new_checks and ctx.server_task:
-                await ctx.send_msgs([{"cmd": "LocationChecks", "locations": new_checks}])
-                ctx.locations_checked = set(ctx.locations_checked or []) | set(new_checks)
-                print(f"[NubbyAP] Sent {len(new_checks)} check(s): {new_checks}")
-
+        # One bad tick must never end the loop: this task is the ONLY thing
+        # that sends checks, and an exception escaping it (a file locked by
+        # the game, a full disk, a half-written JSON file) used to kill it
+        # silently - the client stayed connected and kept receiving items,
+        # but never sent another check until it was restarted.
+        try:
+            if ctx.syncing and _is_connected(ctx):
+                sync_msg = [{"cmd": "Sync"}]
+                if ctx.locations_checked:
+                    sync_msg.append({"cmd": "LocationChecks",
+                                     "locations": list(ctx.locations_checked)})
+                await ctx.send_msgs(sync_msg)
+                ctx.syncing = False
+            await _progress_tick(ctx)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            import traceback
+            print(f"[NubbyAP] progress watcher tick failed (will retry): {e}")
+            _debug_log("watcher tick failed: " + traceback.format_exc().replace("\n", " | "))
         await asyncio.sleep(POLL_INTERVAL)
 
 
@@ -1880,6 +2298,10 @@ async def _launch_main():
         ctx.run_gui()
     ctx.run_cli()
     await ctx.exit_event.wait()
+    try:
+        ctx.local_disconnect_cleanup(False)
+    except Exception as e:
+        print(f"[NubbyAP] exit cleanup failed (non-fatal): {e}")
     await ctx.shutdown()
 
 

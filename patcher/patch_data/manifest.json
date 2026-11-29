@@ -1,0 +1,40 @@
+{
+  "game": "Nubby's Number Factory",
+  "builds": [
+    {
+      "label": "25109973",
+      "files": [
+        {
+          "name": "data.win",
+          "delta": "data.win.25109973.delta",
+          "vanilla_sha256": "b00a69fbe77812e6caff3aa0250c16d24d1e16e9c70cd563bd69eca27506b982",
+          "vanilla_size": 69017884,
+          "patched_sha256": "94a35e487473eb42e52caf7cc3a29573f541c13cd93452059c968abd93da85ae",
+          "patched_size": 69064732,
+          "superseded_patched_sha256": [
+            "e570ae907a7bf8dccad6c85246d5e44ce6ac003de95d52f67262d7d9f339bb20",
+            "418341167d9eb75a120e9ffa234a3eed8013b968bf3c2b49e4acbb495ba6f187"
+          ]
+        }
+      ]
+    },
+    {
+      "label": "26413919",
+      "files": [
+        {
+          "name": "data.win",
+          "delta": "data.win.26413919.delta",
+          "vanilla_sha256": "980cc26b1e3722ddc21d6fc4b6c3b304cf66e63141973e7d2050df4b60325b9a",
+          "vanilla_size": 68867868,
+          "patched_sha256": "456009baa61f20f599cd02423892e764e0bd146430b63e8ec2f8083398a34eb7",
+          "patched_size": 68914844,
+          "superseded_patched_sha256": [
+            "57748282934df5b5c950f3c35e5ec559138484e32e033fa7ad84349193c75ffc",
+            "b4ec61ff9d4db67d6072368d3f96877e603e2664a1bec58f5fed7e9a0cf32b29"
+          ]
+        }
+      ]
+    }
+  ],
+  "patch_version": "2026.11.29"
+}

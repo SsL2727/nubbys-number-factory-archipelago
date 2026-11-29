@@ -16,7 +16,7 @@ from typing import Dict
 from BaseClasses import MultiWorld, Region, Entrance, Location
 from .locations import (
     NNFLocationData, SUPERVISOR_LOCATIONS, CHALLENGE_LOCATIONS,
-    NUBBY_TRIALS_LOCATIONS, SHOP_LOCATIONS,
+    NUBBY_TRIALS_LOCATIONS, SHOP_LOCATIONS, SHOP_ROUNDS,
     ROUND_MILESTONE_LOCATIONS, RESTOCK_MILESTONE_LOCATIONS, POINTS_LOCATIONS
 )
 from .options import NNFOptions
@@ -98,12 +98,74 @@ def create_regions(world: MultiWorld, player: int, options: NNFOptions, goal_sup
         menu_region.exits.append(entrance)
         entrance.connect(sv_region)
 
-    # ── Connect Menu → Challenges / Trials / Shop / Milestones / Restocks / Points (always accessible) ─
+    # ── Access rules ──────────────────────────────────────────────────────────
+    # These used to all be "lambda state: True", with the lock_* / zone
+    # items marked progression but required by nothing. The fill was then
+    # free to put e.g. "Challenges Unlock" on a Challenge location, or a
+    # Progressive Zone Unlock on "Reach Round 60" - seeds that can't be
+    # finished. Every rule below mirrors something the game mod/client
+    # actually enforces.
+    #
+    # can_play: a fresh room locks EVERY supervisor, Tony (SV0) included,
+    # and only this seed's goal supervisors have Unlock items - so nothing
+    # that happens inside a run is reachable before one of them arrives.
+    sv_unlocks = [f"Supervisor {n} Unlock" for n in goal_supervisors]
+    lock_zones = bool(options.lock_zones)
+    lock_zone5 = lock_zones and bool(options.lock_zone5)
+
+    def can_play(state) -> bool:
+        return state.has_any(sv_unlocks, player)
+
+    def zone_unlocks_for_round(round_num: int) -> int:
+        """How many Progressive Zone Unlocks it takes to be IN this round
+        (zone 2/3/4 = rounds 21+/41+/61+; zone 5 = 81+, only gated when
+        lock_zone5 is on)."""
+        if not lock_zones:
+            return 0
+        zone = min(((round_num - 1) // 20) + 1, 5)
+        if zone == 5 and not lock_zone5:
+            zone = 4
+        return zone - 1
+
+    def can_reach_round(state, round_num: int) -> bool:
+        needed = zone_unlocks_for_round(round_num)
+        return can_play(state) and (needed == 0 or state.has("Progressive Zone Unlock", player, needed))
+
+    def can_challenge(state) -> bool:
+        return can_play(state) and (not options.lock_challenges or state.has("Challenges Unlock", player))
+
+    def can_trial(state) -> bool:
+        # Nubby Trials is a tile inside the Challenges roster.
+        return can_challenge(state) and (not options.lock_nubby_trials or state.has("Nubby Trials Unlock", player))
+
+    region_rules = {
+        challenges_region.name: can_challenge,
+        trials_region.name:     can_trial,
+        shop_region.name:       can_play,
+        milestones_region.name: can_play,
+        restocks_region.name:   can_play,
+        points_region.name:     can_play,
+    }
     for region in [challenges_region, trials_region, shop_region, milestones_region, restocks_region, points_region]:
         entrance = Entrance(player, f"Access {region.name}", menu_region)
-        entrance.access_rule = lambda state: True
+        entrance.access_rule = region_rules[region.name]
         menu_region.exits.append(entrance)
         entrance.connect(region)
+
+    # Winning a supervisor run means clearing the final round (80, or
+    # custom_final_round when that's set above 80).
+    final_round = max(80, int(options.custom_final_round.value or 0))
+    for sv_region in supervisor_regions.values():
+        for loc in sv_region.locations:
+            loc.access_rule = lambda state, r=final_round: can_reach_round(state, r)
+    # AP Item Purchase N is sold in the Nth real shop round.
+    for loc in shop_region.locations:
+        slot = loc.address - SHOP_LOCATIONS["AP Item Purchase 1"].code + 1
+        loc.access_rule = lambda state, r=SHOP_ROUNDS[slot - 1]: can_reach_round(state, r)
+    # "Reach Round N" is awarded for clearing round N.
+    for loc in milestones_region.locations:
+        round_num = loc.address - ROUND_MILESTONE_LOCATIONS["Reach Round 5"].code + 5
+        loc.access_rule = lambda state, r=round_num: can_reach_round(state, r)
 
     # ── Register all regions with the multiworld ──────────────────────────────
     world.regions += [menu_region, challenges_region, trials_region, shop_region, milestones_region, restocks_region, points_region]

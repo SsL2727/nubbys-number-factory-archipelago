@@ -122,8 +122,14 @@ class NubbyNumberFactoryWorld(World):
         pool_count = min(opts.supervisors_in_pool.value, 11)
         self.goal_supervisors = self.random.sample(range(1, 12), pool_count)
 
-        # Pre-collect starting supervisors (not placed in the pool)
+        # Pre-collect starting supervisors (not placed in the pool).
+        # A fresh room locks every supervisor (Tony included), so with 0
+        # starting supervisors nothing at all can be played until another
+        # world sends an Unlock - which can never happen in a solo game.
+        # Start with one there instead of failing generation.
         start_count = min(opts.starting_supervisors.value, pool_count)
+        if start_count == 0 and self.multiworld.players == 1:
+            start_count = 1
         start_svs = self.random.sample(self.goal_supervisors, start_count)
         for sv_idx in start_svs:
             name = f"Supervisor {sv_idx} Unlock"
@@ -297,8 +303,19 @@ class NubbyNumberFactoryWorld(World):
         # to trim these too, which the fuzzer caught immediately: a
         # FillError where the affected supervisors' Unlock items were simply
         # missing from the final placements entirely, not misplaced.
-        mandatory = [item for item in pool if item.name in SUPERVISOR_ITEMS]
-        trimmable = [item for item in pool if item.name not in SUPERVISOR_ITEMS]
+        #
+        # Same for Progressive Zone Unlock and the feature Unlock items:
+        # they were trimmable too, so a small seed could drop one and leave
+        # a zone or feature (and every location behind it) locked forever.
+        untrimmable = set(SUPERVISOR_ITEMS) | set(ZONE_ITEMS) | set(LOCK_ITEMS)
+        mandatory = [item for item in pool if item.name in untrimmable]
+        trimmable = [item for item in pool if item.name not in untrimmable]
+        if len(mandatory) > total_locations:
+            from Options import OptionError
+            raise OptionError(
+                f"Nubby's Number Factory (player {self.player}): {len(mandatory)} required items "
+                f"(supervisor/zone/feature unlocks) but only {total_locations} locations. "
+                f"Enable more check types or raise points_check_count.")
         if len(mandatory) + len(trimmable) > total_locations:
             self.random.shuffle(trimmable)
             trimmable = trimmable[:max(0, total_locations - len(mandatory))]
@@ -358,16 +375,18 @@ class NubbyNumberFactoryWorld(World):
 
     # ── Item name groups (for hints, etc.) ────────────────────────────────────
 
-    def get_item_name_groups(self) -> Dict[str, Any]:
-        return {
-            "Shop Items":         set(ITEM_ITEMS.keys()),
-            "Perks":              set(PERK_ITEMS.keys()),
-            "Supervisor Unlocks": set(SUPERVISOR_ITEMS.keys()),
-            "Cosmetics":          set(COSMETIC_ITEMS.keys()),
-            "Zone Unlocks":       set(ZONE_ITEMS.keys()),
-            "Feature Unlocks":    set(LOCK_ITEMS.keys()),
-            "Traps":              set(TRAP_ITEMS.keys()),
-        }
+    # (Was a get_item_name_groups() method, which Archipelago never calls -
+    # the groups simply didn't exist for hints/plando. It reads this
+    # class attribute.)
+    item_name_groups: ClassVar[Dict[str, set]] = {
+        "Shop Items":         set(ITEM_ITEMS.keys()),
+        "Perks":              set(PERK_ITEMS.keys()),
+        "Supervisor Unlocks": set(SUPERVISOR_ITEMS.keys()),
+        "Cosmetics":          set(COSMETIC_ITEMS.keys()),
+        "Zone Unlocks":       set(ZONE_ITEMS.keys()),
+        "Feature Unlocks":    set(LOCK_ITEMS.keys()),
+        "Traps":              set(TRAP_ITEMS.keys()),
+    }
 
 
 # ── Launcher client registration ──────────────────────────────────────────────

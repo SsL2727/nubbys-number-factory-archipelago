@@ -1,67 +1,83 @@
 # Nubby's Number Factory - Archipelago World
 
-An [Archipelago](https://archipelago.gg) randomizer implementation for *Nubby's Number Factory*. Randomization is save-native: game logic is enforced via a companion Python client and a small set of binary patches applied to the game's `data.win`.
+An [Archipelago](https://archipelago.gg) randomizer for *Nubby's Number Factory*. Randomization is save-native: a companion Python client reads and writes the game's own save files, and a patch to the game's `data.win` enforces the item, perk, zone and feature locks in-game.
 
-## What's in this repo
+## Downloads
 
-- `nubbys_number_factory/` - the apworld's Python source (items, locations, options, regions, and the in-game client).
-- `nubbys_number_factory.apworld` - the built, installable apworld package.
-- `gml_patch/PatchApItemLockV30_MASTER.csx` - the raw [UndertaleModTool](https://github.com/UnderminersTeam/UndertaleModTool) script the patched `data.win` is built from, for anyone who wants to inspect it or rebuild it themselves.
-- `poptracker_pack/nnf_poptracker_pack.zip` - a [PopTracker](https://github.com/black-sliver/PopTracker) pack for tracking checks.
+Everything a player needs is on the [latest Release](../../releases/latest):
+
+| File | What it's for |
+|---|---|
+| `nubbys_number_factory.apworld` | The Archipelago world and client |
+| `NNF_AP_Patcher.exe` | Backs up and patches your game's `data.win` (Windows) |
+| `nnf_poptracker_pack.zip` | Optional [PopTracker](https://github.com/black-sliver/PopTracker) pack |
 
 ## Setup
 
-### 1. Back up your own files first
+### 1. Back up your saves
 
-Before touching anything, back up:
+Copy the whole `%LOCALAPPDATA%\NNF_FullVersion\` folder somewhere safe. (The client also takes a one-time backup of your pre-Archipelago save automatically - see "Reverting" below.)
 
-- **Your game's `data.win`** - in your game's install folder (e.g. `...\steamapps\common\Nubby's Number Factory\data.win`). Copy it somewhere safe, e.g. rename your copy to `data.win.vanilla_backup`.
-- **Your save files** - in `%LOCALAPPDATA%\NNF_FullVersion\`. Copy the whole folder somewhere safe.
+### 2. Patch the game
 
-You'll need these to go back to a normal, non-randomized game later (see "Reverting" below).
+1. Close the game.
+2. Run `NNF_AP_Patcher.exe`. It finds the Steam install by itself; if it doesn't, click **Browse** and pick the game folder (the one with `NNF_FULLVERSION.exe`).
+3. Click **Back up + Patch**. It saves your original `data.win` to `NNF_AP_Backup\` inside the game folder, patches the game and verifies the result.
 
-### 2. Install the apworld
+The status line tells you where you stand:
 
-Copy `nubbys_number_factory.apworld` into your Archipelago install's `custom_worlds` folder, then generate or join a game as usual.
+- **base game (unpatched)** - click **Back up + Patch**.
+- **patched for Archipelago** - you're done.
+- **OLDER Archipelago patch** - a newer patch is available; click **Back up + Patch** to update.
+- **unrecognised data.win** - usually a Steam game update. In Steam: right-click the game > Properties > Installed Files > **Verify integrity of game files**, then patch again. If that still says unrecognised, the game updated to a version this patcher doesn't know yet - check for a newer release.
 
-### 3. Patch Data.win
+Steam updates replace `data.win` with an unpatched one. If the game ever crashes right after an update, run the patcher again.
 
-1. Back up your `data.win` (see step 1 above, if you haven't already).
-2. Open your `data.win` in UndertaleModTool and run **Decompile All Code** (or use `UndertaleModCli`'s decompile mode). This produces a folder of `.gml` files - point it somewhere on disk, e.g. `C:\NNF_decompiled\`.
-3. Open `gml_patch/PatchApItemLockV30_MASTER.csx` and either set the `NNF_DECOMP_FOLDER` environment variable to that folder, or edit **line 13** directly:
-   ```csharp
-   string decompFolder = Environment.GetEnvironmentVariable("NNF_DECOMP_FOLDER") ?? @"C:\NNF_decompiled";
-   ```
-4. Run the script against your own `data.win` with UndertaleModCli:
-   ```
-   UndertaleModCli.exe load "data.win" -s "PatchApItemLockV30_MASTER.csx" -o "data.win.patched"
-   ```
-5. Replace the game's `data.win` with `data.win.patched`.
+### 3. Install the apworld
+
+Copy `nubbys_number_factory.apworld` into your Archipelago install's `custom_worlds` folder, then generate or join a game as usual. When updating, replace the old file and restart the Archipelago Launcher.
 
 ### 4. Connect the client
 
-Launch **ArchipelagoLauncher.exe** and pick **Nubby's Number Factory Client** from the list. Enter your server address/port and slot name like any other Archipelago client.
+Launch **ArchipelagoLauncher.exe** and pick **Nubby's Number Factory Client**. Enter your server address and slot name like any other Archipelago client. The client starts the game for you once it's connected.
+
+Each Archipelago game gets its own save slot (in `%LOCALAPPDATA%\NNF_FullVersion\AP_SaveSlots\`), so different multiworlds and your normal save never mix.
 
 ### 5. (Optional) PopTracker
 
-Open [PopTracker](https://github.com/black-sliver/PopTracker), load `poptracker_pack/nnf_poptracker_pack.zip` as a pack, and connect it to the same session for a visual check tracker.
+Load `nnf_poptracker_pack.zip` in PopTracker and connect it to the same session.
 
 ## Reverting to a normal game
 
-To go back to playing the base game, no randomizer:
+1. **Restore `data.win`**: run `NNF_AP_Patcher.exe` and click **Restore original**.
+2. **Restore your saves**: in the client, run `/restore_vanilla`, then restart the game. Or copy your own backup from step 1 back into `%LOCALAPPDATA%\NNF_FullVersion\`.
 
-1. **Restore `data.win`**: replace it with the backup copy you made in step 1.
-2. **Restore your saves**: the client automatically takes a one-time backup of whatever save you had *before* Archipelago ever touched it. In the client, run:
-   ```
-   /restore_vanilla
-   ```
-   Then restart the game. If you'd rather restore your own manual backup from step 1 instead, just copy those files back into `%LOCALAPPDATA%\NNF_FullVersion\` yourself.
+## Client commands
 
-## Advanced: rebuilding the patch yourself
+- `/resync` - re-applies every item you've received. Use it if something you received seems to be missing.
+- `/backup_now` - takes a save backup right away.
+- `/new_run` - clears the in-progress run for the current room (keeps unlocks and progress). Restart the game afterwards.
+- `/restore_vanilla` - restores your pre-Archipelago save.
 
-## Notes
+## Repository layout
 
-- If items you've received ever seem to go missing (e.g. after a rough reconnect), the client supports `/resync` to force a full re-application of everything you've received.
-- The client warns loudly on connect if your `data.win` doesn't look patched - if you see that warning, redo step 3.
-- If the game crashes immediately on launch mentioning a "wad file" or "FORM" error, your `data.win` download was almost certainly incomplete or corrupted - redownload it from the [latest Release](../../releases/latest) and confirm the file is about 69 MB before replacing your game's copy.
-- Steam can silently update the base game (and revert any patched `data.win` back to vanilla if it does so while you're testing locally). If a newer game update ever breaks compatibility, check the [Releases page](../../releases) for a newer `data.win` build.
+- `nubbys_number_factory/` - apworld source (items, locations, options, regions, and the client `NubbyClient.py`).
+- `nubbys_number_factory.apworld` - the built apworld.
+- `gml_patch/PatchApItemLockV30_MASTER.csx` - the [UndertaleModTool](https://github.com/UnderminersTeam/UndertaleModTool) script the patched `data.win` is built from.
+- `patcher/` - source for `NNF_AP_Patcher.exe`. `patch_data/` holds one small binary delta per supported game build plus a manifest of hashes; see `patcher/README.md`.
+- `poptracker_pack/` - the PopTracker pack (unzipped), and `poptracker_pack_generator/` - the script that generates it from the apworld.
+- `tests/` - client tests (`python tests/test_client.py nubbys_number_factory`, likewise `test_roomkey.py` and `test_missing_trials.py`). They stub Archipelago and use a temporary save folder.
+
+## Building it yourself
+
+**apworld:** zip `nubbys_number_factory/` (folder included) together with `archipelago.json` at the top level, and name it `nubbys_number_factory.apworld`.
+
+**Patched `data.win`:** uses UndertaleModCli 0.9.1.2.
+
+1. Dump the vanilla game's code: `UndertaleModCli dump data.win -c UMT_DUMP_ALL -o <dump folder>`. The `.gml` files land in `<dump folder>\CodeEntries`. Use a fresh dump of the exact build you're patching.
+2. Set `NNF_DECOMP_FOLDER` to that `CodeEntries` folder and run `UndertaleModCli load data.win -s gml_patch/PatchApItemLockV30_MASTER.csx -o data.win.patched`.
+3. The script must keep LF line endings - its anchors are matched against the LF dump verbatim (`.gitattributes` enforces this).
+
+**Patcher:** see `patcher/README.md` (`make_delta.py` adds a build's delta, then PyInstaller builds the exe).
+
+**PopTracker pack:** `python poptracker_pack_generator/generate_poptracker_pack.py` rebuilds `poptracker_pack/`; zip its contents for release.
